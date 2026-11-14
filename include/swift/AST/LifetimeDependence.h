@@ -555,6 +555,17 @@ public:
   bool canConvertTargetTo(const LifetimeDependenceInfo &fromDeps,
                           const LifetimeDependentInterface &to) const;
 
+  /// Determine whether this interface and 'other' have the same effective
+  /// lifetime dependencies. Both interfaces must have the same parameters.
+  ///
+  /// A target's effective dependence ignores what canConvertTo ignores: an
+  /// Escapable target has none, and a 'copy' of an Escapable source is
+  /// dropped. A target with no remaining source is immortal. So, with
+  /// 'T == Int', '@_lifetime(copy t)' is equivalent to '@_lifetime(immortal)'.
+  ///
+  /// Unlike canConvertTo in both directions, this is exact on both sides.
+  bool isEquivalentTo(const LifetimeDependentInterface &other) const;
+
   /// Whether this interface has a lifetime dependence target with the given
   /// index.
   bool hasTarget(unsigned targetIndex) const;

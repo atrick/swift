@@ -27,6 +27,7 @@
 #include "swift/AST/Expr.h"
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/GenericSignature.h"
+#include "swift/AST/LifetimeDependence.h"
 #include "swift/AST/NameLookupRequests.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/TypeCheckRequests.h"
@@ -1942,6 +1943,56 @@ checkOverrideAvailability(ValueDecl *override, ValueDecl *base) {
   return result;
 }
 
+/// Determine whether an override has the same lifetime dependencies as the
+/// overridden declaration.
+///
+/// In the class case, a caller may dispatch through the base and relies on the
+/// base's dependencies, so an override with a dependency that the base lacks
+/// can lead to use-after-free. An override with fewer dependencies is safe, but
+/// is also rejected.
+///
+/// In the derived protocol case, this is not needed for soundness because a
+/// witness is checked separately against each requirement it satisfies. It is
+/// done to avoid likely programmer mistakes and so that restated protocol
+/// requirements follow the same rule as class overrides.
+///
+/// In both cases, loosening this rule later would be source compatible.
+///
+/// The base's type is expressed in terms of the override's generic environment
+/// (for a class, by substituting the subclass's generic arguments; for a
+/// restated protocol requirement, by reinterpreting the base protocol's Self as
+/// the derived protocol's Self), and the dependencies are compared by their
+/// effect (see LifetimeDependentInterface::isEquivalentTo). So a dependency
+/// whose target becomes Escapable, or a 'copy' of a source that becomes
+/// Escapable, is ignored, as it is in function conversion (see
+/// LifetimeDependentInterface::canConvertTo).
+static bool overrideLifetimesMatch(AbstractFunctionDecl *overrideFn,
+                                   AbstractFunctionDecl *baseFn) {
+  Type overrideType = overrideFn->getMethodInterfaceType();
+  Type baseType = baseFn->getMethodInterfaceType();
+  if (overrideType->hasError() || baseType->hasError())
+    return true;
+
+  if (baseType->hasTypeParameter()) {
+    auto subs = SubstitutionMap::getOverrideSubstitutions(baseFn, overrideFn);
+    baseType = baseType.subst(subs);
+  }
+  // Map into the override's generic environment so that the remaining type
+  // parameters' Escapable-ness is known.
+  auto *overrideFnType = overrideFn->mapTypeIntoEnvironment(overrideType)
+                             ->castTo<AnyFunctionType>();
+  auto *baseFnType =
+      overrideFn->mapTypeIntoEnvironment(baseType)->castTo<AnyFunctionType>();
+
+  // Override matching requires the same parameters. Accessors match through
+  // their storage, which has the same indices.
+  ASSERT(overrideFnType->getNumParams() == baseFnType->getNumParams());
+
+  LifetimeDependentInterface overrideInterface(overrideFn, overrideFnType);
+  LifetimeDependentInterface baseInterface(baseFn, baseFnType);
+  return overrideInterface.isEquivalentTo(baseInterface);
+}
+
 static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
   // This can happen with circular inheritance.
   // FIXME: This shouldn't be possible once name lookup goes through the
@@ -2181,6 +2232,15 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
         !cast<AbstractFunctionDecl>(base)->hasAsync()) {
       diags.diagnose(override, diag::override_with_more_effects, override,
                      "async");
+      diags.diagnose(base, diag::overridden_here);
+    }
+
+    // Both a class member override and a restated requirement in a derived
+    // protocol must have the same lifetime dependencies as the overridden
+    // declaration.
+    if (!overrideLifetimesMatch(overrideFn, baseFn)) {
+      diags.diagnose(override, diag::override_lifetime_dependence_mismatch,
+                     override);
       diags.diagnose(base, diag::overridden_here);
     }
 

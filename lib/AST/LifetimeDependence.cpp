@@ -31,6 +31,8 @@
 #include "clang/AST/Decl.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 
 #define DEBUG_TYPE "LifetimeDependence"
 
@@ -48,6 +50,18 @@ static bool isTypeUnknown(Type t) {
     return true;
 
   return false;
+}
+
+/// Get the type of a function's result dependence target: the yielded type of
+/// a coroutine, otherwise the result type.
+static Type getResultOrYieldType(AnyFunctionType *fnType) {
+  if (fnType->isCoroutine()) {
+    // TODO: Extend tracking to coroutines with multiple yields and / or
+    // yields and results.
+    ASSERT(fnType->getYields().size() == 1);
+    return fnType->getYields().front().getType();
+  }
+  return fnType->getResult();
 }
 
 std::string LifetimeDescriptor::getString() const {
@@ -633,15 +647,8 @@ public:
         isImplicit(false),
         isInit(false),
         hasUnsafeNonEscapableResult(false) {
-    if (funcType->isCoroutine()) {
-      assert(funcType->getYields().size() == 1);
-      resultTy = GenericEnvironment::mapTypeIntoEnvironment(
-        env, funcType->getYields().front().getType());
-    } else {
-      resultTy = 
-          GenericEnvironment::mapTypeIntoEnvironment(env,
-                                                     funcType->getResult());
-    }
+    resultTy = GenericEnvironment::mapTypeIntoEnvironment(
+        env, getResultOrYieldType(funcType));
   }
 
   std::optional<llvm::ArrayRef<LifetimeDependenceInfo>>
@@ -2306,10 +2313,11 @@ Type LifetimeDependentInterface::getSourceOrTargetType(unsigned index) const {
     return interface->getParams()[index].getPlainType();
   }
   if (index == numParams) {
-    return implicitSelfType ? *implicitSelfType : interface->getResult();
+    return implicitSelfType ? *implicitSelfType
+                            : getResultOrYieldType(interface);
   }
   if (implicitSelfType && index == numParams + 1) {
-    return interface->getResult();
+    return getResultOrYieldType(interface);
   }
   llvm_unreachable("Invalid lifetime source or target index.");
 }
@@ -2341,7 +2349,8 @@ bool LifetimeDependentInterface::canConvertTargetTo(
   const auto targetIndex = fromDeps.getTargetIndex();
   // Lifetime dependencies with Escapable targets, and 'copy' dependencies with
   // Escapable sources are always ignored (see Dependency type requirements in
-  // LifetimeAnnotation.md).
+  // LifetimeAnnotation.md). isEquivalentTo applies the same rules; keep them in
+  // sync.
   //
   // We only need to check if the target and sources are Escapable for the
   // lifetime dependence we are converting from (this), not the one we are
@@ -2420,6 +2429,82 @@ bool LifetimeDependentInterface::canConvertTargetTo(
 
 bool LifetimeDependentInterface::hasTarget(unsigned targetIndex) const {
   return getLifetimeDependenceFor(lifetimes, targetIndex).has_value();
+}
+
+namespace {
+/// The dependence that a lifetime dependence target effectively has. See
+/// LifetimeDependentInterface::isEquivalentTo.
+struct EffectiveDependence {
+  llvm::SmallBitVector inherit;
+  llvm::SmallBitVector scope;
+  llvm::SmallBitVector addressable;
+  bool captures = false;
+
+  bool operator==(const EffectiveDependence &other) const {
+    return inherit == other.inherit && scope == other.scope &&
+           addressable == other.addressable && captures == other.captures;
+  }
+  bool operator!=(const EffectiveDependence &other) const {
+    return !(*this == other);
+  }
+};
+} // end anonymous namespace
+
+bool LifetimeDependentInterface::isEquivalentTo(
+    const LifetimeDependentInterface &other) const {
+  if (lifetimes == other.lifetimes)
+    return true;
+
+  // Every source index is below this bound.
+  unsigned numIndices = interface->getNumParams() + 1;
+  for (auto *deps : {&lifetimes, &other.lifetimes}) {
+    for (auto &dep : *deps)
+      numIndices = std::max(numIndices, dep.getParamIndicesLength());
+  }
+
+  auto getEffective = [&](const LifetimeDependentInterface &iface,
+                          unsigned targetIndex) {
+    EffectiveDependence effective;
+    effective.inherit.resize(numIndices);
+    effective.scope.resize(numIndices);
+    effective.addressable.resize(numIndices);
+    auto dep = getLifetimeDependenceFor(iface.lifetimes, targetIndex);
+    if (!dep)
+      return effective;
+    auto addIndices = [&](IndexSubset *indices, llvm::SmallBitVector &bits,
+                          bool dropEscapableSources) {
+      if (!indices)
+        return;
+      for (unsigned index : indices->getIndices()) {
+        if (dropEscapableSources &&
+            isTypeKnownAndEscapable(iface.getSourceOrTargetType(index)))
+          continue;
+        bits.set(index);
+      }
+    };
+    addIndices(dep->getInheritIndices(), effective.inherit,
+               /*dropEscapableSources=*/true);
+    addIndices(dep->getScopeIndices(), effective.scope,
+               /*dropEscapableSources=*/false);
+    addIndices(dep->getAddressableIndices(), effective.addressable,
+               /*dropEscapableSources=*/false);
+    effective.captures = dep->hasCaptures();
+    return effective;
+  };
+
+  llvm::SmallSetVector<unsigned, 4> targets;
+  for (auto *deps : {&lifetimes, &other.lifetimes}) {
+    for (auto &dep : *deps)
+      targets.insert(dep.getTargetIndex());
+  }
+  return llvm::all_of(targets, [&](unsigned targetIndex) {
+    // An Escapable target has no dependence. Both interfaces have the same
+    // parameters, so checking one side is enough.
+    if (isTypeKnownAndEscapable(getSourceOrTargetType(targetIndex)))
+      return true;
+    return getEffective(*this, targetIndex) ==
+           getEffective(other, targetIndex);
+  });
 }
 
 // =============================================================================
