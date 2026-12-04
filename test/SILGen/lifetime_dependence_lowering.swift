@@ -136,4 +136,12 @@ class SynthesizedAccessors {
   @_borrowed subscript(borrowed ne: ImmortalFoo) -> ImmortalFoo {
     @_lifetime(copy ne) get { ne }
   }
+
+  // The same-type rule does not add a dependence on an index of the result's
+  // type. Combined with 'immortal', it used to assert.
+  // CHECK-LABEL: sil{{.*}} @$s{{.*}}20SynthesizedAccessorsC{{.*}}12immortalSame{{.*}}cig : $
+  // CHECK-SAME: -> @lifetime(immortal) @owned ImmortalFoo
+  subscript(immortalSame ne: ImmortalFoo) -> ImmortalFoo {
+    @_lifetime(immortal) _read { yield ImmortalFoo() }
+  }
 }

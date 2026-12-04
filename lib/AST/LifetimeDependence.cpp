@@ -473,6 +473,10 @@ class LifetimeDependenceChecker {
   // diagnostics, and allows bypassing diagnostics for special cases.
   bool performedDiagnostics = false;
 
+  // Set when a synthesized accessor's result dependence is copied from the
+  // accessor that it wraps.
+  bool resultInferredFromWrappedAccessor = false;
+
 public:
   static unsigned getResultIndex(EnumElementDecl *eed) {
     auto *paramList = eed->getParameterList();
@@ -1517,8 +1521,11 @@ protected:
       // regular methods...
     }
 
-    // Infer non-Escapable results / yields
-    if (isDiagnosedNonEscapable(resultTy)) {
+    // Infer non-Escapable results / yields. A synthesized accessor that has the
+    // result dependence of the accessor it wraps needs no further inference;
+    // the same-type rule could add a parameter dependence that the wrapped
+    // accessor lacks, or combine one with an immortal result.
+    if (isDiagnosedNonEscapable(resultTy) && !resultInferredFromWrappedAccessor) {
       if (isInit && isImplicitOrSIL()) {
         inferImplicitInit();
       } else {
@@ -1716,6 +1723,7 @@ protected:
         if (auto deps = wrappedAccessor->getLifetimeDependencies()) {
           if (auto resultDep = getLifetimeDependenceFor(*deps, resultIndex)) {
             inferResultDependence(*resultDep);
+            resultInferredFromWrappedAccessor = true;
             return;
           }
         }
