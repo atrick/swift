@@ -288,12 +288,22 @@ DescriptiveDeclKind Decl::getDescriptiveKind() const {
        return DescriptiveDeclKind::MutableAddressor;
 
      case AccessorKind::Read:
-     case AccessorKind::YieldingBorrow:
        return DescriptiveDeclKind::ReadAccessor;
 
+     // Name a yield_once_2 coroutine accessor by its spelling, as
+     // getAccessorNameForDiagnostic does.
+     case AccessorKind::YieldingBorrow:
+       return accessor->isSpelledWithLegacyCoroutineSyntax()
+                  ? DescriptiveDeclKind::ReadAccessor
+                  : DescriptiveDeclKind::YieldingBorrowAccessor;
+
      case AccessorKind::Modify:
-     case AccessorKind::YieldingMutate:
        return DescriptiveDeclKind::ModifyAccessor;
+
+     case AccessorKind::YieldingMutate:
+       return accessor->isSpelledWithLegacyCoroutineSyntax()
+                  ? DescriptiveDeclKind::ModifyAccessor
+                  : DescriptiveDeclKind::YieldingMutateAccessor;
 
      case AccessorKind::Init:
        return DescriptiveDeclKind::InitAccessor;
